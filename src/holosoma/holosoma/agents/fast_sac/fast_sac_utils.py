@@ -23,10 +23,14 @@ class SimpleReplayBuffer(nn.Module):
         n_steps: int = 1,
         gamma: float = 0.99,
         device=None,
+        storage_device=None,
     ):
         """
         A simple replay buffer that stores transitions in a circular buffer.
         Supports n-step returns and asymmetric observations.
+
+        If storage_device is set (e.g. "cpu") and device is cuda, buffer tensors
+        live on CPU to save VRAM; samples are moved to device when returned.
         """
         super().__init__()
 
@@ -37,18 +41,23 @@ class SimpleReplayBuffer(nn.Module):
         self.n_critic_obs = n_critic_obs
         self.gamma = gamma
         self.n_steps = n_steps
-        self.device = device
+        self.device = device if isinstance(device, torch.device) else torch.device(device or "cpu")
+        self.storage_device = (
+            torch.device(storage_device) if storage_device is not None else self.device
+        )
 
-        self.observations = torch.zeros((n_env, buffer_size, n_obs), device=device, dtype=torch.float)
-        self.actions = torch.zeros((n_env, buffer_size, n_act), device=device, dtype=torch.float)
-        self.rewards = torch.zeros((n_env, buffer_size), device=device, dtype=torch.float)
-        self.dones = torch.zeros((n_env, buffer_size), device=device, dtype=torch.long)
-        self.truncations = torch.zeros((n_env, buffer_size), device=device, dtype=torch.long)
-        self.next_observations = torch.zeros((n_env, buffer_size, n_obs), device=device, dtype=torch.float)
+        self.observations = torch.zeros((n_env, buffer_size, n_obs), device=self.storage_device, dtype=torch.float)
+        self.actions = torch.zeros((n_env, buffer_size, n_act), device=self.storage_device, dtype=torch.float)
+        self.rewards = torch.zeros((n_env, buffer_size), device=self.storage_device, dtype=torch.float)
+        self.dones = torch.zeros((n_env, buffer_size), device=self.storage_device, dtype=torch.long)
+        self.truncations = torch.zeros((n_env, buffer_size), device=self.storage_device, dtype=torch.long)
+        self.next_observations = torch.zeros((n_env, buffer_size, n_obs), device=self.storage_device, dtype=torch.float)
         # Store full critic observations
-        self.critic_observations = torch.zeros((n_env, buffer_size, n_critic_obs), device=device, dtype=torch.float)
+        self.critic_observations = torch.zeros(
+            (n_env, buffer_size, n_critic_obs), device=self.storage_device, dtype=torch.float
+        )
         self.next_critic_observations = torch.zeros(
-            (n_env, buffer_size, n_critic_obs), device=device, dtype=torch.float
+            (n_env, buffer_size, n_critic_obs), device=self.storage_device, dtype=torch.float
         )
         self.ptr = 0
 
@@ -56,12 +65,16 @@ class SimpleReplayBuffer(nn.Module):
         self,
         tensor_dict: TensorDict,
     ):
-        observations = tensor_dict["observations"]
-        actions = tensor_dict["actions"]
-        rewards = tensor_dict["next"]["rewards"]
-        dones = tensor_dict["next"]["dones"]
-        truncations = tensor_dict["next"]["truncations"]
-        next_observations = tensor_dict["next"]["observations"]
+        observations = tensor_dict["observations"].to(self.storage_device, non_blocking=True)
+        actions = tensor_dict["actions"].to(self.storage_device, non_blocking=True)
+        rewards = tensor_dict["next"]["rewards"].to(self.storage_device, non_blocking=True)
+        dones = tensor_dict["next"]["dones"].to(self.storage_device, non_blocking=True)
+        truncations = tensor_dict["next"]["truncations"].to(self.storage_device, non_blocking=True)
+        next_observations = tensor_dict["next"]["observations"].to(self.storage_device, non_blocking=True)
+        critic_observations = tensor_dict["critic_observations"].to(self.storage_device, non_blocking=True)
+        next_critic_observations = tensor_dict["next"]["critic_observations"].to(
+            self.storage_device, non_blocking=True
+        )
 
         ptr = self.ptr % self.buffer_size
         self.observations[:, ptr] = observations
@@ -70,9 +83,6 @@ class SimpleReplayBuffer(nn.Module):
         self.dones[:, ptr] = dones
         self.truncations[:, ptr] = truncations
         self.next_observations[:, ptr] = next_observations
-        critic_observations = tensor_dict["critic_observations"]
-        next_critic_observations = tensor_dict["next"]["critic_observations"]
-        # Store full critic observations
         self.critic_observations[:, ptr] = critic_observations
         self.next_critic_observations[:, ptr] = next_critic_observations
         self.ptr += 1
@@ -86,7 +96,7 @@ class SimpleReplayBuffer(nn.Module):
                 0,
                 min(self.buffer_size, self.ptr),
                 (self.n_env, batch_size),
-                device=self.device,
+                device=self.storage_device,
             )
             obs_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_obs)
             act_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_act)
@@ -120,7 +130,7 @@ class SimpleReplayBuffer(nn.Module):
                     0,
                     self.buffer_size,
                     (self.n_env, batch_size),
-                    device=self.device,
+                    device=self.storage_device,
                 )
             else:
                 # Buffer not full - ensure n-step sequence doesn't exceed valid data
@@ -129,7 +139,7 @@ class SimpleReplayBuffer(nn.Module):
                     0,
                     max_start_idx,
                     (self.n_env, batch_size),
-                    device=self.device,
+                    device=self.storage_device,
                 )
             obs_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_obs)
             act_indices = indices.unsqueeze(-1).expand(-1, -1, self.n_act)
@@ -145,7 +155,7 @@ class SimpleReplayBuffer(nn.Module):
 
             # Create sequential indices for each sample
             # This creates a [n_env, batch_size, n_step] tensor of indices
-            seq_offsets = torch.arange(self.n_steps, device=self.device).view(1, 1, -1)
+            seq_offsets = torch.arange(self.n_steps, device=self.storage_device).view(1, 1, -1)
             all_indices = (indices.unsqueeze(-1) + seq_offsets) % self.buffer_size  # [n_env, batch_size, n_step]
 
             # Gather all rewards and terminal flags
@@ -167,7 +177,7 @@ class SimpleReplayBuffer(nn.Module):
             effective_n_steps = done_masks.sum(2)
 
             # Create discount factors
-            discounts = torch.pow(self.gamma, torch.arange(self.n_steps, device=self.device))  # [n_steps]
+            discounts = torch.pow(self.gamma, torch.arange(self.n_steps, device=self.storage_device))  # [n_steps]
 
             # Apply masks and discounts to rewards
             masked_rewards = all_rewards * done_masks  # [n_env, batch_size, n_step]
@@ -239,7 +249,7 @@ class SimpleReplayBuffer(nn.Module):
         if self.n_steps > 1 and self.ptr >= self.buffer_size:
             # Roll back the truncation flags introduced for safe sampling
             self.truncations[:, current_pos - 1] = curr_truncations
-        return out
+        return out.to(self.device, non_blocking=True)
 
 
 class EmpiricalNormalization(nn.Module):

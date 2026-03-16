@@ -36,6 +36,14 @@ python src/holosoma/holosoma/train_agent.py \
     --training.seed 1
 ```
 
+**Windows (Isaac Sim bundled Python):** To use the Python environment inside Isaac Sim (e.g. to avoid conda/CUDA conflicts), run training via:
+
+```bat
+call scripts\run_with_isaacsim_python.bat src\holosoma\holosoma\train_agent.py exp:t1-29dof simulator:isaacsim logger:wandb --training.seed 1
+```
+
+PowerShell: `.\scripts\run_with_isaacsim_python.ps1 src/holosoma/holosoma/train_agent.py exp:t1-29dof simulator:isaacsim logger:wandb --training.seed 1`
+
 Once checkpoints are saved, you can evaluate policies using [In-Training Evaluation](#in-training-evaluation) (same simulator as training) or cross-simulator evaluation in MuJoCo (see [holosoma_inference](../holosoma_inference/README.md)).
 
 ### MJWarp Training for Locomotion (Velocity Tracking)

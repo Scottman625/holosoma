@@ -3,6 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from torch import nn
+from loguru import logger
 
 
 class Actor(nn.Module):
@@ -79,10 +80,21 @@ class Actor(nn.Module):
         nn.init.constant_(self.fc_logstd.bias, 0.0)
 
     def forward(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if torch.isnan(obs).any():
+            logger.error("NaN detected in actor input obs")
         x = self.process_obs(obs)
+        if torch.isnan(x).any():
+            logger.error("NaN detected after actor.process_obs")
         x = self.net(x)
+        if torch.isnan(x).any():
+            logger.error("NaN detected after actor.net forward")
         mean = self.fc_mu(x)
         log_std = self.fc_logstd(x)
+        if torch.isnan(mean).any() or torch.isnan(log_std).any():
+            logger.error("NaN detected in actor mean/log_std before squashing")
+        # 防禦：避免 NaN/Inf 傳入後續運算，造成訓練崩潰
+        mean = torch.nan_to_num(mean, nan=0.0, posinf=1e3, neginf=-1e3).clamp(-1e3, 1e3)
+        log_std = torch.nan_to_num(log_std, nan=0.0, posinf=10.0, neginf=-10.0).clamp(-10.0, 10.0)
         log_std = torch.tanh(log_std)
         log_std = self.log_std_min + 0.5 * (self.log_std_max - self.log_std_min) * (
             log_std + 1
@@ -98,9 +110,24 @@ class Actor(nn.Module):
 
     def get_actions_and_log_probs(self, obs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         _, mean, log_std = self(obs)
-        std = log_std.exp()
+        if torch.isnan(mean).any() or torch.isnan(log_std).any():
+            logger.error(
+                "NaN detected in actor.get_actions_and_log_probs: mean/log_std contain NaNs "
+                "(mean_min={}, mean_max={}, log_std_min={}, log_std_max={})".format(
+                    float(torch.nan_to_num(mean, nan=0.0).min()),
+                    float(torch.nan_to_num(mean, nan=0.0).max()),
+                    float(torch.nan_to_num(log_std, nan=0.0).min()),
+                    float(torch.nan_to_num(log_std, nan=0.0).max()),
+                )
+            )
+        std = log_std.exp().clamp(min=1e-6)
+        if torch.isnan(std).any():
+            logger.error("NaN detected in actor std after exp(log_std)")
         dist = torch.distributions.Normal(mean, std)
         raw_action = dist.rsample()
+        raw_action = torch.nan_to_num(raw_action, nan=0.0, posinf=1.0, neginf=-1.0)
+        if torch.isnan(raw_action).any():
+            logger.error("NaN detected in actor raw_action (rsample from Normal)")
 
         if self.use_tanh:
             # Apply tanh to get bounded actions in [-1, 1]

@@ -44,6 +44,15 @@ from holosoma.utils.safe_torch_import import (
 torch.set_float32_matmul_precision("high")
 
 
+def _triton_available() -> bool:
+    """Triton is required by torch.compile's inductor backend on GPU; not available on Windows / Isaac Sim in practice."""
+    try:
+        import triton  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 class FastSACEnv:
     def __init__(
         self,
@@ -333,6 +342,12 @@ class FastSACAgent(BaseAlgo):
 
         logger.info(f"actor_obs_dim: {actor_obs_dim}, critic_obs_dim: {critic_obs_dim}")
 
+        is_cuda = (isinstance(device, torch.device) and device.type == "cuda") or (
+            isinstance(device, str) and device.startswith("cuda")
+        )
+        storage_device = "cpu" if (args.replay_buffer_on_cpu and is_cuda) else device
+        if storage_device == "cpu":
+            logger.info("Replay buffer on CPU to save GPU memory")
         self.rb = SimpleReplayBuffer(
             n_env=env.num_envs,
             buffer_size=args.buffer_size,
@@ -342,6 +357,7 @@ class FastSACAgent(BaseAlgo):
             n_steps=args.num_steps,
             gamma=args.gamma,
             device=device,
+            storage_device=storage_device,
         )
 
         if args.use_symmetry:
@@ -410,15 +426,55 @@ class FastSACAgent(BaseAlgo):
         q_optimizer = self.q_optimizer
         alpha_optimizer = self.alpha_optimizer
 
+        # 在 _update_main 一開始，先檢查 batch 裡的觀測／回報是否已有 NaN
+        if torch.isnan(data["observations"]).any():
+            logger.error("NaN detected in obs batch")
+        if torch.isnan(data["next"]["observations"]).any():
+            logger.error("NaN detected in next_obs batch")
+        if torch.isnan(data["next"]["rewards"]).any():
+            logger.error("NaN detected in rewards batch")
+        if torch.isnan(data["next"]["dones"]).any():
+            logger.error("NaN detected in dones batch")
+
         with self._maybe_amp():
-            next_observations = data["next"]["observations"]
-            critic_observations = data["critic_observations"]
-            next_critic_observations = data["next"]["critic_observations"]
+            # 防禦：將觀測中的 NaN/Inf 替換並 clamp，避免 actor 崩潰並利於追蹤來源
+            _obs_clamp = 1e6
+            next_observations = torch.nan_to_num(
+                data["next"]["observations"].float(),
+                nan=0.0,
+                posinf=_obs_clamp,
+                neginf=-_obs_clamp,
+            ).clamp(-_obs_clamp, _obs_clamp)
+            critic_observations = torch.nan_to_num(
+                data["critic_observations"].float(),
+                nan=0.0,
+                posinf=_obs_clamp,
+                neginf=-_obs_clamp,
+            ).clamp(-_obs_clamp, _obs_clamp)
+            next_critic_observations = torch.nan_to_num(
+                data["next"]["critic_observations"].float(),
+                nan=0.0,
+                posinf=_obs_clamp,
+                neginf=-_obs_clamp,
+            ).clamp(-_obs_clamp, _obs_clamp)
             actions = data["actions"]
             rewards = data["next"]["rewards"]
             dones = data["next"]["dones"].bool()
             truncations = data["next"]["truncations"].bool()
             bootstrap = (truncations | ~dones).float()
+
+            # 週期性列印觀測統計，協助偵錯數值範圍與爆掉情況
+            if self.is_main_process and self.global_step % 1000 == 0:
+                try:
+                    logger.info(
+                        "FastSAC next_obs stats: min={:.4e}, max={:.4e}, mean={:.4e}",
+                        next_observations.min().item(),
+                        next_observations.max().item(),
+                        next_observations.mean().item(),
+                    )
+                except Exception:
+                    # 避免因為非常態 batch 形狀在這裡再度丟錯
+                    logger.warning("Failed to compute next_obs stats for logging")
 
             with torch.no_grad():
                 next_state_actions, next_state_log_probs = actor.get_actions_and_log_probs(next_observations)
@@ -474,6 +530,15 @@ class FastSACAgent(BaseAlgo):
             scaler.step(alpha_optimizer)
             scaler.update()
 
+        # High-precision logging of critic grad norm for debugging (only on main process, infrequent).
+        if self.is_main_process and self.global_step % 1000 == 0:
+            logger.info(
+                "FastSAC critic_grad_norm (step {}): {:.8e}".format(
+                    self.global_step,
+                    critic_grad_norm.detach().item(),
+                )
+            )
+
         return (
             rewards.mean(),
             critic_grad_norm.detach(),
@@ -524,6 +589,16 @@ class FastSACAgent(BaseAlgo):
             actor_grad_norm = torch.tensor(0.0, device=self.device)
         scaler.step(actor_optimizer)
         scaler.update()
+
+        # High-precision logging of actor grad norm for debugging (only on main process, infrequent).
+        if self.is_main_process and self.global_step % 1000 == 0:
+            logger.info(
+                "FastSAC actor_grad_norm (step {}): {:.8e}".format(
+                    self.global_step,
+                    actor_grad_norm.detach().item(),
+                )
+            )
+
         return (
             actor_grad_norm.detach(),
             actor_loss.detach(),
@@ -647,7 +722,23 @@ class FastSACAgent(BaseAlgo):
     def learn(self) -> None:
         args = self.config
         device = self.device
-        if args.compile:
+        # torch.compile with inductor backend requires Triton on GPU (not available on Windows/Isaac Sim)
+        # and a C++ compiler when not using CUDA. Disable when CPU, CUDA unavailable, or Triton missing.
+        cuda_ok = torch.cuda.is_available() and (
+            (isinstance(device, torch.device) and device.type == "cuda")
+            or (isinstance(device, str) and device.startswith("cuda"))
+        )
+        use_compile = args.compile and cuda_ok and _triton_available()
+        if args.compile and not use_compile:
+            if not cuda_ok:
+                logger.info(
+                    "torch.compile disabled (CUDA unavailable or CPU device); set --algo.config.compile False to hide this."
+                )
+            else:
+                logger.info(
+                    "torch.compile disabled (Triton not available in this environment, e.g. Windows/Isaac Sim); set --algo.config.compile False to hide this."
+                )
+        if use_compile:
             update_main = torch.compile(self._update_main)
             update_pol = torch.compile(self._update_pol)
             policy = torch.compile(self.policy)
@@ -786,8 +877,35 @@ class FastSACAgent(BaseAlgo):
                         # Add current env rewards (not part of training loop accumulation)
                         loss_dict["env_rewards"] = rewards.mean().item()
 
+                    # 每 100 代印 reward 各項均值與 obs 尺度，用於排查 reward 崩壞 / 觀測爆炸
+                    extra_log_dicts = {}
+                    if self.global_step % 100 == 0:
+                        env_raw = self.unwrapped_env
+                        if getattr(env_raw, "reward_manager", None) is not None:
+                            rm = env_raw.reward_manager
+                            L = env_raw.episode_length_buf.float().clamp(min=1.0)
+                            term_means = {}
+                            for name in rm.active_terms:
+                                s = rm.episode_sums[name]
+                                term_means[f"rew_{name}"] = (s / L).mean().item()
+                            extra_log_dicts["RewardTerms"] = term_means
+                        if getattr(self, "rb", None) is not None and self.rb.ptr > 0:
+                            try:
+                                sample_batch = self.rb.sample(1)
+                                obs = sample_batch["observations"]
+                                if obs.numel() > 0:
+                                    extra_log_dicts["Obs"] = {
+                                        "mean": obs.float().mean().item(),
+                                        "std": obs.float().std().item(),
+                                        "max_abs": obs.float().abs().max().item(),
+                                    }
+                            except Exception:
+                                pass
+
                     # Use logging helper
-                    self.logging_helper.post_epoch_logging(it=self.global_step, loss_dict=loss_dict, extra_log_dicts={})
+                    self.logging_helper.post_epoch_logging(
+                        it=self.global_step, loss_dict=loss_dict, extra_log_dicts=extra_log_dicts
+                    )
                 if args.save_interval > 0 and self.global_step > 0 and self.global_step % args.save_interval == 0:
                     if self.is_main_process:
                         logger.info(f"Saving model at global step {self.global_step}")

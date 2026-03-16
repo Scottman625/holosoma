@@ -5,7 +5,7 @@ import copy
 import dataclasses
 import os
 import xml.etree.ElementTree as ET
-from typing import Any
+from typing import Any, Dict
 
 import pathlib
 import trimesh
@@ -307,8 +307,11 @@ class IsaacSim(BaseSimulator):
             prim_path="/World/envs/env_.*/Robot", spawn=spawn, init_state=init_state, actuators=actuators
         )
 
+        # Use prim-path regex discovery for both feet to avoid explicit body_names
+        # resolution issues (e.g. duplicated left foot and missing right foot).
+        # This pattern covers common naming variants used in our assets.
         contact_sensor_config: ContactSensorCfg = ContactSensorCfg(
-            prim_path="/World/envs/env_.*/Robot/.*",
+            prim_path=r"/World/envs/env_.*/Robot/.*(left|right)_foot(_link|_contact_point)?",
             history_length=self.simulator_config.contact_sensor_history_length,
             update_period=0.005,
             track_air_time=True,
@@ -609,7 +612,22 @@ class IsaacSim(BaseSimulator):
         #     ),
         # ),
 
-        self.dof_ids, self.dof_names = self._robot.find_joints(dof_names_list, preserve_order=True)
+        # Resolve each config joint name to exactly one Isaac Sim joint index (by name), so that
+        # action/obs/reward use the same semantic mapping regardless of internal sim order.
+        dof_ids = []
+        dof_names_from_sim = []
+        for cfg_name in dof_names_list:
+            ids, names = self._robot.find_joints([cfg_name], preserve_order=True)
+            if len(ids) != 1:
+                raise ValueError(
+                    f"Joint name '{cfg_name}' must match exactly one joint in Isaac Sim; got {len(ids)}. "
+                    f"Matches: {names}. Fix robot_config.dof_names or USD joint names."
+                )
+            dof_ids.append(ids[0])
+            dof_names_from_sim.append(names[0])
+        self.dof_ids = dof_ids
+        # Keep config order and names; Isaac names may differ (e.g. casing).
+        self.dof_names = list(self.robot_config.dof_names)
         self.body_ids, self.body_names = self._robot.find_bodies(self.robot_config.body_names, preserve_order=True)
 
         self._body_list = self.body_names.copy()
@@ -639,25 +657,82 @@ class IsaacSim(BaseSimulator):
         self.num_dof = len(self.dof_ids)
         self.num_bodies = len(self.body_ids)
 
-        # warning if the dof_ids order does not match the joint_names order in robot_config
-        if self.dof_ids != list(range(self.num_dof)):
-            logger.warning(
-                "The order of the joint_names in the robot_config does not match the "
-                "order of the joint_ids in IsaacSim."
+        # Log resolved joint mapping (config index/name -> Isaac index/name) for verification.
+        mismatches = [i for i in range(self.num_dof) if dof_names_from_sim[i] != self.robot_config.dof_names[i]]
+        if mismatches:
+            logger.info(
+                "Joint mapping (by name): %d names differ in casing/spelling between config and Isaac Sim.",
+                len(mismatches),
+            )
+        logger.debug("Joint mapping (config DOF index/name -> IsaacSim index/name):")
+        for i in range(self.num_dof):
+            logger.debug(
+                "  DOF %s: config=%s -> isaacsim[%s]=%s",
+                i,
+                self.robot_config.dof_names[i],
+                self.dof_ids[i],
+                dof_names_from_sim[i],
             )
 
-        # assert if  aligns with config
         assert self.num_dof == len(self.robot_config.dof_names), "Number of DOFs must be equal to number of actions"
         assert self.num_bodies == len(self.robot_config.body_names), (
             "Number of bodies must be equal to number of body names"
         )
-        # import ipdb; ipdb.set_trace()
         assert self.dof_names == self.robot_config.dof_names, "DOF names must match the config"
         assert self.body_names == self.robot_config.body_names, "Body names must match the config"
 
+        # Map robot body names to contact_sensor body indices. Contact sensor may not include
+        # all robot bodies (e.g. H1, AL1); missing bodies get index 0 and are zeroed in refresh.
+        sensor_body_names = list(self.contact_sensor.body_names)
+        logger.info(
+            "Contact sensor reported body_names (count={}): {}",
+            len(sensor_body_names),
+            sensor_body_names,
+        )
+        # Build a mapping from leaf-name (last path component) to sensor index, so that
+        # config body names like "left_foot_link" can be matched against full prim paths
+        # like "/World/envs/env_0/Robot/left_foot_link". Use lowercased key for case-insensitive match.
+        leaf_to_sensor_idx: Dict[str, int] = {}
+        for idx, full_name in enumerate(sensor_body_names):
+            leaf = full_name.split("/")[-1]
+            leaf_lower = leaf.lower()
+            if leaf_lower not in leaf_to_sensor_idx:
+                leaf_to_sensor_idx[leaf_lower] = idx
+
+        missing_body_names = []
+        contact_body_ids_list: list[int] = []
+        for body_name in self.body_names:
+            if body_name in sensor_body_names:
+                contact_body_ids_list.append(sensor_body_names.index(body_name))
+            elif body_name.lower() in leaf_to_sensor_idx:
+                # Match by leaf-name when sensor stores full prim paths (case-insensitive).
+                sensor_idx = leaf_to_sensor_idx[body_name.lower()]
+                contact_body_ids_list.append(sensor_idx)
+                logger.info(
+                    "Contact sensor: matched body '{}' to sensor entry '{}' (index {}) via leaf-name match.",
+                    body_name,
+                    sensor_body_names[sensor_idx],
+                    sensor_idx,
+                )
+            else:
+                # No matching entry in contact sensor; will be zeroed in refresh_sim_tensors.
+                missing_body_names.append(body_name)
+                contact_body_ids_list.append(0)
+
+        if missing_body_names:
+            logger.warning(
+                "Bodies missing from contact sensor (contact force will be zero): {}",
+                missing_body_names,
+            )
         self._contact_to_robot_body_ids = torch.tensor(
-            [self.contact_sensor.body_names.index(body_name) for body_name in self.body_names],
+            contact_body_ids_list,
             device=self.sim_device,
+            dtype=torch.long,
+        )
+        self._contact_body_ids_missing = torch.tensor(
+            [i for i, b in enumerate(self.body_names) if b in missing_body_names],
+            device=self.sim_device,
+            dtype=torch.long,
         )
 
         # return self.num_dof, self.num_bodies, self.dof_names, self.body_names
@@ -755,6 +830,58 @@ class IsaacSim(BaseSimulator):
         # Initialize robot tensors
         self.refresh_sim_tensors()
 
+        # 先跑幾十步再讀 contact，避免剛 reset 時接觸尚未穩定
+        _warmup_steps = 50
+        for _ in range(_warmup_steps):
+            self.sim.step(render=False)
+        self.refresh_sim_tensors()
+
+        # 印出位置：prepare_sim()，用於確認 contact sensor 讀值是否生效
+        foot_body_names = [
+            "left_foot_link",
+            "left_foot_contact_point",
+            "right_foot_link",
+            "right_foot_contact_point",
+        ]
+        force_threshold = 1.0
+        for name in foot_body_names:
+            if name not in self.body_names:
+                continue
+            idx = self.body_names.index(name)
+            norms = self.contact_forces[:, idx, :].norm(dim=-1)
+            mean_f = norms.mean().item()
+            max_f = norms.max().item()
+            n_with_contact = (norms > force_threshold).sum().item()
+            logger.info(
+                "Foot contact [{}] mean={:.4f} max={:.4f} envs_with_contact(>{:.1f})={}/{}",
+                name,
+                mean_f,
+                max_f,
+                force_threshold,
+                n_with_contact,
+                self.num_envs,
+            )
+        # 腳底高度（left/right_foot_link 的 z），方便判斷是否已接地
+        if "left_foot_link" in self.body_names and "right_foot_link" in self.body_names:
+            idx_left = self.body_names.index("left_foot_link")
+            idx_right = self.body_names.index("right_foot_link")
+            left_z = self._rigid_body_pos[:, idx_left, 2].mean().item()
+            right_z = self._rigid_body_pos[:, idx_right, 2].mean().item()
+            logger.info(
+                "Foot height (mean z) left_foot_link={:.4f} right_foot_link={:.4f}",
+                left_z,
+                right_z,
+            )
+        idx_left_foot = self.body_names.index("left_foot_link")
+        idx_right_foot = self.body_names.index("right_foot_link")
+        left_force = self.contact_forces[:, idx_left_foot, :].norm(dim=-1).mean().item()
+        right_force = self.contact_forces[:, idx_right_foot, :].norm(dim=-1).mean().item()
+        logger.info(
+            "Foot contact L/R mean force (for reward): {:.4f} / {:.4f}",
+            left_force,
+            right_force,
+        )
+
         # Initialize acceleration tensors ONLY if bridge is enabled
         if self.simulator_config.bridge.enabled:
             logger.info("Bridge enabled: initializing acceleration computation tensors")
@@ -782,6 +909,8 @@ class IsaacSim(BaseSimulator):
         self.contact_forces = self.contact_sensor.data.net_forces_w[
             :, self._contact_to_robot_body_ids
         ]  # (num_envs, num_bodies, 3)
+        if self._contact_body_ids_missing.numel() > 0:
+            self.contact_forces[:, self._contact_body_ids_missing, :] = 0
 
         # Issue: data.net_forces_w_history is not cleared after a reset.
         # Solution: We only read the most recent decimation_factor steps.
@@ -790,6 +919,8 @@ class IsaacSim(BaseSimulator):
         self.contact_forces_history[:, :effective_history_length, :, :] = self.contact_sensor.data.net_forces_w_history[
             :, :effective_history_length, self._contact_to_robot_body_ids
         ]  # (num_envs, history_length, num_bodies, 3), the first index is the most recent
+        if self._contact_body_ids_missing.numel() > 0:
+            self.contact_forces_history[:, :effective_history_length, self._contact_body_ids_missing, :] = 0
 
         self._rigid_body_pos = self._robot.data.body_pos_w[:, self.body_ids, :]
         self._rigid_body_rot = self._robot.data.body_quat_w[:, self.body_ids][

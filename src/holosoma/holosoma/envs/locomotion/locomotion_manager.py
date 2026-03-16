@@ -32,6 +32,12 @@ class LeggedRobotLocomotionManager(BaseTask):
 
         self.base_quat = self.simulator.base_quat
 
+        # Track termination statistics for debugging (e.g., fraction of timeouts vs non-timeouts).
+        # 0 = no episode ended on this step, 1 = non-timeout termination, 2 = timeout.
+        self.termination_reason_buf = torch.zeros(
+            self.num_envs, dtype=torch.long, device=self.device, requires_grad=False
+        )
+
         # initialize some data used later on
         self._init_counters()
         # joint positions offsets
@@ -169,9 +175,18 @@ class LeggedRobotLocomotionManager(BaseTask):
             self.episode_length_buf[env_ids] = target_buf["episode_length_buf"].to(self.episode_length_buf.dtype)
             self.reset_buf[env_ids] = target_buf["reset_buf"].to(self.reset_buf.dtype)
             self.time_out_buf[env_ids] = target_buf["time_out_buf"].to(self.time_out_buf.dtype)
+            # For restored states, we do not treat this as a freshly ended episode.
+            self.termination_reason_buf[env_ids] = 0
             self._pending_episode_update_mask[env_ids] = False
             self._pending_episode_lengths[env_ids] = 0
         else:
+            # Classify termination reasons for episodes that just ended on this step.
+            # Episodes that ended due to timeout have time_out_buf == 1; others are treated as non-timeout.
+            if env_ids.numel() > 0:
+                timeouts = self.time_out_buf[env_ids] > 0
+                # 2 = timeout, 1 = non-timeout termination
+                self.termination_reason_buf[env_ids[timeouts]] = 2
+                self.termination_reason_buf[env_ids[~timeouts]] = 1
             self.episode_length_buf[env_ids] = 0
             self.reset_buf[env_ids] = 1
             self._pending_episode_update_mask[env_ids] = True
@@ -179,6 +194,26 @@ class LeggedRobotLocomotionManager(BaseTask):
     def _update_log_dict(self):
         avg = self._get_average_episode_tracker().get_average()
         self.log_dict["average_episode_length"] = avg.detach().cpu()
+        # 目前所有 env 的「當前回合步數」平均，有回合結束前就非零，方便判斷訓練有在跑
+        self.log_dict["mean_current_episode_length"] = (
+            self.episode_length_buf.float().mean().detach().cpu()
+        )
+        # 當步 reset/timeout 比例，用於排查 done/truncation 是否正確
+        self.log_dict["done_rate"] = self.reset_buf.float().mean().detach().cpu()
+        self.log_dict["timeout_rate"] = self.time_out_buf.float().mean().detach().cpu()
+
+        # Aggregate termination statistics over episodes that ended since the last reset.
+        mask = self._pending_episode_update_mask
+        if mask.any():
+            ids = mask.nonzero(as_tuple=False).flatten()
+            reasons = self.termination_reason_buf[ids]
+            if reasons.numel() > 0:
+                # Fractions among episodes that just ended.
+                timeout_frac = (reasons == 2).float().mean()
+                non_timeout_frac = (reasons == 1).float().mean()
+                # Log as Env/* so they appear alongside other environment metrics.
+                self.log_dict["termination_timeout_frac"] = timeout_frac.detach().cpu()
+                self.log_dict["termination_non_timeout_frac"] = non_timeout_frac.detach().cpu()
 
     ################ Curriculum #################
 

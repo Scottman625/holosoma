@@ -206,6 +206,9 @@ class FastSACConfig:
     buffer_size: int = 1024
     """the replay memory buffer size per environment"""
 
+    replay_buffer_on_cpu: bool = True
+    """store replay buffer on CPU to save VRAM when training on GPU; samples are moved to device when used"""
+
     num_steps: int = 1
     """the number of steps to use for the multi-step return"""
 
@@ -275,8 +278,8 @@ class FastSACConfig:
     num_q_networks: int = 2
     """number of Q-networks to ensemble"""
 
-    max_grad_norm: float = 0.0
-    """the maximum gradient norm"""
+    max_grad_norm: float = 1.0
+    """the maximum gradient norm; 0 disables clipping and causes logged grad_norm to be 0"""
 
     amp: bool = True
     """whether to use amp"""

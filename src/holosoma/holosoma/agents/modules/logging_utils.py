@@ -98,6 +98,9 @@ class LoggingHelper:
         self.ep_infos: list[dict[str, Any]] = []
         self.raw_ep_infos: list[dict[str, Any]] = []
         self.rewbuffer: deque[float] = deque(maxlen=100)
+        # lenbuffer: last 100 completed episode lengths (only episodes that ended during rollout).
+        # Train/mean_episode_length = mean(lenbuffer) → noisy, per-iteration mix of recent terminations.
+        # Contrast with Env/average_episode_length = curriculum's exponential moving average (smooth).
         self.lenbuffer: deque[float] = deque(maxlen=100)
         self.cur_reward_sum: torch.Tensor = torch.zeros(num_envs, dtype=torch.float, device=self.device)
         self.cur_episode_length: torch.Tensor = torch.zeros(num_envs, dtype=torch.float, device=self.device)
@@ -186,6 +189,7 @@ class LoggingHelper:
         ep_string, ep_scalars_to_log = self._log_episode_info()
 
         env_log_dict = self.episode_env_tensors.mean_and_clear()
+        # Env/*: from env's to_log (e.g. Env/average_episode_length = curriculum's smoothed episode length)
         env_log_dict = {f"Env/{k}": v for k, v in env_log_dict.items()}
 
         fps = int(
@@ -202,22 +206,21 @@ class LoggingHelper:
             ep_scalars_to_log=ep_scalars_to_log,
         )
 
-        # Create console output
-        log_string = self._create_console_output(
-            it=it,
-            loss_dict=loss_dict,
-            env_log_dict=env_log_dict,
-            extra_log_dicts=extra_log_dicts,
-            ep_string=ep_string,
-            width=width,
-            pad=pad,
-            iteration_time=iteration_time,
-            fps=fps,
-        )
-
-        # Use rich Live to update console
-        with Live(Panel(log_string, title=self.title), refresh_per_second=4, console=console):
-            pass
+        # Create console output（每 25 代印一次，減少刷屏）
+        if it % 25 == 0:
+            log_string = self._create_console_output(
+                it=it,
+                loss_dict=loss_dict,
+                env_log_dict=env_log_dict,
+                extra_log_dicts=extra_log_dicts,
+                ep_string=ep_string,
+                width=width,
+                pad=pad,
+                iteration_time=iteration_time,
+                fps=fps,
+            )
+            with Live(Panel(log_string, title=self.title), refresh_per_second=4, console=console):
+                pass
 
         # Clear episode infos after logging
         self.ep_infos.clear()

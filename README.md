@@ -51,6 +51,45 @@ bash scripts/setup_inference.sh
 bash scripts/setup_retargeting.sh
 ```
 
+On Windows you can use Isaac Sim in two ways:
+
+**Option A – Conda environment** (e.g. after pip-installing isaacsim in your env). Note: on some setups this may run training on CPU; use Option B for GPU.
+
+```bat
+call scripts\source_isaacsim_setup.bat
+python src\holosoma\holosoma\train_agent.py exp:t1-29dof-fast-sac simulator:isaacsim ...
+```
+
+**Option B – Isaac Sim bundled Python (recommended for GPU training)**. Uses the Python that ships with standalone Isaac Sim. Requires Isaac Sim installed under the project as `_isaac_sim`. **First time:** install holosoma into that environment:
+
+```bat
+call scripts\install_holosoma_in_isaacsim.bat
+```
+
+Then run training:
+
+```bat
+call scripts\launch_isaacsim.bat -p src\holosoma\holosoma\train_agent.py exp:t1-29dof-fast-sac simulator:isaacsim logger:wandb --training.seed 1 --training.headless True
+```
+
+Or explicitly:
+
+```bat
+call scripts\run_with_isaacsim_python.bat src\holosoma\holosoma\train_agent.py exp:t1-29dof-fast-sac simulator:isaacsim ...
+```
+
+PowerShell (Option B):
+
+```powershell
+.\scripts\launch_isaacsim.bat -p src/holosoma/holosoma/train_agent.py exp:t1-29dof-fast-sac simulator:isaacsim logger:wandb --training.seed 1 --training.headless True
+```
+
+To launch the Isaac Sim GUI only (no script), run:
+
+```bat
+call scripts\launch_isaacsim.bat
+```
+
 ### Training
 
 Train a G1 robot with FastSAC on IsaacGym:
